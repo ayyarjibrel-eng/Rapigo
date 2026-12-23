@@ -1,0 +1,6 @@
+{
+  "name": "RapiGo",
+  "description": "Your Ride, Your Way — Bike, Auto & Car booking platform for Supaul, Bihar by Founder Ayyar Jibrel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
