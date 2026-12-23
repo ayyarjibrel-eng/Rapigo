@@ -300,6 +300,7 @@ export default function App() {
           initialRole={authModalRole}
           lang={lang}
           serviceAreas={config.serviceAreas}
+          integrations={config.integrations}
           onClose={() => setAuthModalOpen(false)}
           onAuthenticated={handleAuthenticated}
         />

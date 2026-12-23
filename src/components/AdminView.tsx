@@ -822,7 +822,14 @@ export function AdminView({ session, onRequireLogin, refreshTrigger }: AdminView
                         <div>{p.customerName}</div>
                         <div className="text-slate-500">{p.driverName}</div>
                       </td>
-                      <td className="py-3 pr-4 text-xs uppercase">{p.method}</td>
+                      <td className="py-3 pr-4 text-xs">
+                        <span className="uppercase">{p.method}</span>
+                        {p.gateway && (
+                          <div className="text-[11px] text-slate-400 font-mono">
+                            {p.gateway === 'razorpay' ? 'Razorpay' : p.gateway === 'manual_utr' ? 'Manual UTR' : 'Cash'}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-3 pr-4 text-xs font-semibold capitalize">
                         <span
                           className={
@@ -929,6 +936,12 @@ export function AdminView({ session, onRequireLogin, refreshTrigger }: AdminView
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">GST / Registration Status</label>
                   <input value={gstDraft} onChange={(e) => setGstDraft(e.target.value)} className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 outline-none focus:border-[#1D4ED8]" />
+                </div>
+                <div className="text-[11px] text-slate-600 pt-1">
+                  Razorpay Checkout:{' '}
+                  <span className={data.integrations?.razorpayConfigured ? 'font-semibold text-emerald-700' : 'font-semibold text-amber-700'}>
+                    {data.integrations?.razorpayConfigured ? 'Connected' : 'Awaiting Secrets (Manual UTR Fallback Active)'}
+                  </span>
                 </div>
                 <button type="submit" className="w-full py-3 rounded-xl bg-[#0B1B3B] text-white text-sm font-semibold">
                   Save Platform Settings
@@ -1116,14 +1129,68 @@ export function AdminView({ session, onRequireLogin, refreshTrigger }: AdminView
                   100% owned and controlled by Founder <strong>Ayyar Jibrel</strong> ({data.settings.founderEmail}). Configured across Supaul, Madhubani, Saharsa &amp; Darbhanga, Bihar.
                 </p>
               </div>
+              {/* Payment & SMS Gateways Status (Read-only from server env) */}
+              <div className="border border-slate-200 rounded-xl p-4 bg-[#F4F7FB] space-y-3">
+                <div>
+                  <h3 className="font-display text-sm font-bold text-[#0B1B3B]">Payment &amp; SMS Gateways Status</h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Add keys inside AI Studio <strong>Settings → Secrets</strong> (never stored in the browser or UI).
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div className="bg-white border border-slate-200 rounded-lg p-3">
+                    <div className="text-slate-500">SMS OTP Delivery</div>
+                    <div className={`font-semibold mt-0.5 ${data.integrations?.smsConfigured ? 'text-emerald-700' : 'text-amber-700'}`}>
+                      {data.integrations?.smsConfigured
+                        ? `Connected (${data.integrations.smsMode.toUpperCase()})`
+                        : 'Preview Fallback Active'}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-400 mt-1 break-words">
+                      MSG91_AUTH_KEY, MSG91_OTP_TEMPLATE_ID or FAST2SMS_API_KEY
+                    </div>
+                  </div>
+                  <div className="bg-white border border-slate-200 rounded-lg p-3">
+                    <div className="text-slate-500">Razorpay Checkout</div>
+                    <div className={`font-semibold mt-0.5 ${data.integrations?.razorpayConfigured ? 'text-emerald-700' : 'text-amber-700'}`}>
+                      {data.integrations?.razorpayConfigured ? 'Connected' : 'Pending Keys'}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-400 mt-1 break-words">
+                      RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET
+                    </div>
+                  </div>
+                  <div className="bg-white border border-slate-200 rounded-lg p-3">
+                    <div className="text-slate-500">Razorpay Webhook</div>
+                    <div className={`font-semibold mt-0.5 ${data.integrations?.razorpayWebhookConfigured ? 'text-emerald-700' : 'text-amber-700'}`}>
+                      {data.integrations?.razorpayWebhookConfigured ? 'Connected' : 'Pending Secret'}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-400 mt-1 break-words">
+                      RAZORPAY_WEBHOOK_SECRET · /api/webhooks/razorpay
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <div className="divide-y divide-slate-100 text-sm">
                 {[
-                  ['Live Integrations Status (Honest Check)', 'Browser GPS (active on user permission) and local Express booking DB are connected. SMS OTP delivery and automated UPI/card payment capture are NOT yet connected — preview OTP and manual UTR verification are used.'],
+                  [
+                    'Live Integrations Status (Honest Check)',
+                    `Browser GPS and Express booking DB are connected. SMS OTP: ${
+                      data.integrations?.smsConfigured
+                        ? `${data.integrations.smsMode.toUpperCase()} connected`
+                        : 'NOT configured yet (preview OTP active)'
+                    }. Razorpay UPI/Card: ${
+                      data.integrations?.razorpayConfigured
+                        ? 'connected (Checkout + HMAC verification)'
+                        : 'NOT configured yet (manual UTR fallback active)'
+                    }. Razorpay Webhook: ${
+                      data.integrations?.razorpayWebhookConfigured ? 'connected' : 'pending secret'
+                    }.`,
+                  ],
                   ['Business Registration', 'Register sole proprietorship / Pvt Ltd / LLP under Indian law'],
                   ['GST Compliance', 'Apply for GSTIN once applicable aggregator threshold is met'],
                   ['Driver KYC & Permits', 'Enforce Aadhaar, DL, Vehicle RC, commercial permit & insurance checks before approval'],
                   ['Bihar Transport Rules', 'Review Motor Vehicle Aggregator Guidelines & Bihar state transport permit requirements'],
-                  ['Production SMS & Payment Gateway', 'Connect MSG91/Twilio DLT SMS OTP and Razorpay/Cashfree PG webhook before public launch'],
+                  ['Production SMS & Payment Gateway', 'MSG91/Fast2SMS DLT OTP and Razorpay Orders/Verify/Webhook endpoints are wired server-side. Configure keys in Settings → Secrets and run a live test transaction before public launch.'],
                   ['Android APK Generation (Capacitor / TWA)', 'PWA manifest, service worker, icons, and capacitor.config.json are configured. Run npm run build, npx cap add android, npx cap sync, and build signed APK inside Android Studio (see ANDROID_APK_GUIDE.md).'],
                 ].map(([title, desc]) => (
                   <div key={String(title)} className="py-3">

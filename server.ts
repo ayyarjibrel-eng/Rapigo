@@ -146,6 +146,8 @@ interface DbSchema {
     driverEarning: number;
     paymentMethod: 'cash' | 'upi' | 'online';
     paymentStatus: 'pending_verification' | 'paid' | 'refunded' | 'failed';
+    razorpayOrderId?: string | null;
+    razorpayPaymentId?: string | null;
     status: 'searching' | 'accepted' | 'arrived' | 'in_progress' | 'completed' | 'cancelled';
     otpPin: string;
     customerRating: number | null;
@@ -168,6 +170,7 @@ interface DbSchema {
     platformCommission: number;
     driverEarning: number;
     method: 'cash' | 'upi' | 'online';
+    gateway?: 'razorpay' | 'manual_utr' | 'cash';
     status: 'pending_verification' | 'paid' | 'refunded' | 'failed';
     referenceId: string;
     refundAmount: number;
@@ -1603,9 +1606,118 @@ function hasEnvAdminPasscode(): boolean {
   return Boolean(process.env.RAPIGO_ADMIN_PASSCODE && process.env.RAPIGO_ADMIN_PASSCODE.trim().length > 0);
 }
 
+const otpRateLimit = new Map<string, number[]>();
+
+interface RawBodyRequest extends Request {
+  rawBody?: Buffer;
+}
+
+function getSmsConfig(): { mode: 'msg91' | 'fast2sms' | 'preview'; configured: boolean } {
+  const preferred = (process.env.SMS_PROVIDER || '').trim().toLowerCase();
+  const hasMsg91 = Boolean(process.env.MSG91_AUTH_KEY?.trim() && process.env.MSG91_OTP_TEMPLATE_ID?.trim());
+  const hasFast2Sms = Boolean(process.env.FAST2SMS_API_KEY?.trim());
+  if (preferred === 'msg91' && hasMsg91) return { mode: 'msg91', configured: true };
+  if (preferred === 'fast2sms' && hasFast2Sms) return { mode: 'fast2sms', configured: true };
+  if (hasMsg91) return { mode: 'msg91', configured: true };
+  if (hasFast2Sms) return { mode: 'fast2sms', configured: true };
+  return { mode: 'preview', configured: false };
+}
+
+function getIntegrationStatus() {
+  const sms = getSmsConfig();
+  const rzpKeyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
+  const rzpSecret = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
+  const rzpWebhook = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || '';
+  const razorpayConfigured = Boolean(rzpKeyId && rzpSecret);
+  return {
+    smsMode: sms.mode,
+    smsConfigured: sms.configured,
+    razorpayConfigured,
+    razorpayWebhookConfigured: Boolean(rzpWebhook),
+    razorpayKeyId: razorpayConfigured ? rzpKeyId : null,
+  };
+}
+
+async function sendRealSmsOtp(
+  phone: string,
+  code: string,
+): Promise<{ delivered: boolean; provider: 'msg91' | 'fast2sms' | 'preview'; error?: string }> {
+  const sms = getSmsConfig();
+  if (!sms.configured) {
+    return { delivered: false, provider: 'preview' };
+  }
+
+  try {
+    if (sms.mode === 'msg91') {
+      const authKey = process.env.MSG91_AUTH_KEY!.trim();
+      const templateId = process.env.MSG91_OTP_TEMPLATE_ID!.trim();
+      const url = new URL('https://control.msg91.com/api/v5/otp');
+      url.searchParams.set('template_id', templateId);
+      url.searchParams.set('mobile', `91${phone}`);
+      url.searchParams.set('otp', code);
+      const resp = await fetch(url.toString(), {
+        method: 'POST',
+        headers: {
+          authkey: authKey,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) {
+        return { delivered: false, provider: 'msg91', error: `MSG91 returned HTTP ${resp.status}` };
+      }
+      return { delivered: true, provider: 'msg91' };
+    }
+
+    // Fast2SMS OTP route
+    const apiKey = process.env.FAST2SMS_API_KEY!.trim();
+    const resp = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+      method: 'POST',
+      headers: {
+        authorization: apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        route: 'otp',
+        variables_values: code,
+        numbers: phone,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) {
+      return { delivered: false, provider: 'fast2sms', error: `Fast2SMS returned HTTP ${resp.status}` };
+    }
+    return { delivered: true, provider: 'fast2sms' };
+  } catch {
+    return { delivered: false, provider: sms.mode, error: 'SMS gateway request timed out or failed' };
+  }
+}
+
+function checkOtpRateLimit(phoneKey: string): string | null {
+  const now = Date.now();
+  const windowMs = 10 * 60_000;
+  const recent = (otpRateLimit.get(phoneKey) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length > 0 && now - recent[recent.length - 1] < 30_000) {
+    return 'Please wait 30 seconds before requesting another OTP.';
+  }
+  if (recent.length >= 5) {
+    return 'Too many OTP requests. Please try again in 10 minutes.';
+  }
+  recent.push(now);
+  otpRateLimit.set(phoneKey, recent);
+  return null;
+}
+
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '512kb' }));
+app.use(
+  express.json({
+    limit: '512kb',
+    verify: (req, _res, buf) => {
+      (req as RawBodyRequest).rawBody = Buffer.from(buf);
+    },
+  }),
+);
 
 // Health check
 app.get('/api/health', (_req, res) => {
@@ -1625,7 +1737,7 @@ app.get('/api/events', (req, res) => {
   });
 });
 
-// Public config (settings without secrets, active vehicles, service areas, promos, notifications)
+// Public config (settings without secrets, active vehicles, service areas, promos, notifications, gateway status)
 app.get('/api/public/config', (_req, res) => {
   res.json({
     settings: db.settings,
@@ -1633,6 +1745,7 @@ app.get('/api/public/config', (_req, res) => {
     serviceAreas: db.serviceAreas.filter((a) => a.active),
     promos: db.promos.filter((p) => p.active),
     notifications: db.notifications.slice(0, 10),
+    integrations: getIntegrationStatus(),
   });
 });
 
@@ -1685,8 +1798,8 @@ app.post('/api/rides/estimate', (req, res) => {
   res.json({ distanceKm, durationMins, ...fare });
 });
 
-// Mobile OTP Auth (Customer & Driver)
-app.post('/api/auth/send-otp', (req, res) => {
+// Mobile OTP Auth (Customer & Driver) — real SMS via MSG91/Fast2SMS when configured, preview fallback otherwise
+app.post('/api/auth/send-otp', async (req, res) => {
   const { phone, role } = req.body ?? {};
   if (!isValidPhone(phone)) {
     res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number' });
@@ -1696,18 +1809,48 @@ app.post('/api/auth/send-otp', (req, res) => {
     res.status(400).json({ error: 'Invalid account role' });
     return;
   }
+  const cleanPhone = phone.trim();
+  const key = `${role}:${cleanPhone}`;
+  const limitError = checkOtpRateLimit(key);
+  if (limitError) {
+    res.status(429).json({ error: limitError });
+    return;
+  }
   const code = String(crypto.randomInt(100000, 999999));
-  const key = `${role}:${phone.trim()}`;
+  const smsResult = await sendRealSmsOtp(cleanPhone, code);
+
+  if (smsResult.provider !== 'preview' && !smsResult.delivered) {
+    res.status(502).json({
+      error: smsResult.error || 'SMS OTP gateway could not deliver the message. Check API keys and DLT template.',
+    });
+    return;
+  }
+
   otpStore.set(key, {
     codeHash: hashPassword(code),
     expiresAt: Date.now() + 5 * 60_000,
     role,
   });
-  // Preview SMS delivery: returns OTP directly because no external SMS gateway secret is configured
+
+  if (smsResult.delivered) {
+    // Real SMS sent — never return OTP in API response
+    res.json({
+      ok: true,
+      phone: cleanPhone,
+      expiresInSec: 300,
+      deliveryMode: 'sms',
+      provider: smsResult.provider,
+    });
+    return;
+  }
+
+  // Preview mode fallback when no SMS gateway secrets are configured
   res.json({
     ok: true,
-    phone: phone.trim(),
+    phone: cleanPhone,
     expiresInSec: 300,
+    deliveryMode: 'preview',
+    provider: 'preview',
     previewOtp: code,
   });
 });
@@ -2168,6 +2311,7 @@ app.post('/api/rides/:id/verify-payment', requireAuth, (req: AuthedRequest, res)
       platformCommission: ride.platformCommission,
       driverEarning: ride.driverEarning,
       method: ride.paymentMethod,
+      gateway: 'manual_utr' as const,
       status: 'paid',
       referenceId: utr,
       refundAmount: 0,
@@ -2178,6 +2322,7 @@ app.post('/api/rides/:id/verify-payment', requireAuth, (req: AuthedRequest, res)
     db.payments.unshift(payment);
   } else {
     payment.status = 'paid';
+    payment.gateway = 'manual_utr';
     payment.referenceId = utr;
     payment.verifiedAt = nowIso();
   }
@@ -2185,6 +2330,227 @@ app.post('/api/rides/:id/verify-payment', requireAuth, (req: AuthedRequest, res)
   saveDb();
   broadcast('rides');
   res.json({ ride, payment });
+});
+
+// Razorpay Order Creation (server-authoritative amount strictly from DB ride record)
+app.post('/api/payments/razorpay/create-order', requireAuth, async (req: AuthedRequest, res) => {
+  const keyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
+  const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
+  if (!keyId || !keySecret) {
+    res.status(503).json({
+      error: 'Razorpay is not configured yet. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Settings → Secrets.',
+    });
+    return;
+  }
+  const rideId = sanitizeText(req.body?.rideId, 64);
+  const ride = db.rides.find((r) => r.id === rideId);
+  if (!ride || ride.customerId !== req.session?.userId) {
+    res.status(404).json({ error: 'Ride not found for this customer account.' });
+    return;
+  }
+  if (ride.status === 'cancelled') {
+    res.status(400).json({ error: 'Cannot pay for a cancelled ride.' });
+    return;
+  }
+  if (ride.paymentStatus === 'paid' || ride.paymentStatus === 'refunded') {
+    res.status(409).json({ error: `Ride payment is already ${ride.paymentStatus}.` });
+    return;
+  }
+
+  const amountPaise = Math.max(100, Math.round(ride.finalFare * 100));
+  const basicAuth = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+
+  try {
+    const resp = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basicAuth}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        amount: amountPaise,
+        currency: 'INR',
+        receipt: ride.bookingCode,
+        notes: {
+          rideId: ride.id,
+          bookingCode: ride.bookingCode,
+          district: ride.district || 'Supaul',
+        },
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!resp.ok) {
+      res.status(502).json({ error: `Razorpay order creation failed (HTTP ${resp.status}). Verify keys.` });
+      return;
+    }
+
+    const order = (await resp.json()) as { id: string; amount: number; currency: string };
+    ride.razorpayOrderId = order.id;
+
+    let payment = db.payments.find((p) => p.rideId === ride.id);
+    if (!payment) {
+      payment = {
+        id: uid('pay'),
+        rideId: ride.id,
+        bookingCode: ride.bookingCode,
+        district: ride.district || 'Supaul',
+        customerName: ride.customerName,
+        driverName: ride.driverName || 'Unassigned',
+        amount: ride.finalFare,
+        platformCommission: ride.platformCommission,
+        driverEarning: ride.driverEarning,
+        method: ride.paymentMethod,
+        gateway: 'razorpay',
+        status: 'pending_verification',
+        referenceId: order.id,
+        refundAmount: 0,
+        refundReason: null,
+        verifiedAt: null,
+        createdAt: nowIso(),
+      };
+      db.payments.unshift(payment);
+    } else {
+      payment.gateway = 'razorpay';
+      payment.referenceId = order.id;
+    }
+
+    saveDb();
+    res.json({
+      orderId: order.id,
+      amount: order.amount,
+      currency: order.currency,
+      keyId,
+      bookingCode: ride.bookingCode,
+      customerName: ride.customerName,
+      customerPhone: ride.customerPhone,
+    });
+  } catch {
+    res.status(502).json({ error: 'Unable to reach Razorpay servers. Please try again.' });
+  }
+});
+
+// Razorpay Signature Verification (timing-safe HMAC-SHA256)
+app.post('/api/payments/razorpay/verify', requireAuth, (req: AuthedRequest, res) => {
+  const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
+  if (!keySecret) {
+    res.status(503).json({ error: 'Razorpay secret is not configured.' });
+    return;
+  }
+  const rideId = sanitizeText(req.body?.rideId, 64);
+  const orderId = sanitizeText(req.body?.razorpay_order_id, 80);
+  const paymentId = sanitizeText(req.body?.razorpay_payment_id, 80);
+  const signature = sanitizeText(req.body?.razorpay_signature, 160);
+
+  if (!rideId || !orderId || !paymentId || !signature) {
+    res.status(400).json({ error: 'Missing Razorpay verification parameters.' });
+    return;
+  }
+
+  const ride = db.rides.find((r) => r.id === rideId);
+  if (!ride) {
+    res.status(404).json({ error: 'Ride not found.' });
+    return;
+  }
+  const isOwner = req.session?.role === 'customer' && ride.customerId === req.session.userId;
+  const isAdmin = req.session?.role === 'admin';
+  if (!isOwner && !isAdmin) {
+    res.status(403).json({ error: 'Not authorized to verify this ride payment.' });
+    return;
+  }
+  if (!ride.razorpayOrderId || ride.razorpayOrderId !== orderId) {
+    res.status(400).json({ error: 'Order ID does not match this ride.' });
+    return;
+  }
+
+  const expectedSig = crypto
+    .createHmac('sha256', keySecret)
+    .update(`${orderId}|${paymentId}`)
+    .digest('hex');
+
+  if (!safeEqualString(signature, expectedSig)) {
+    res.status(400).json({ error: 'Invalid payment signature. Verification rejected.' });
+    return;
+  }
+
+  ride.paymentStatus = 'paid';
+  ride.razorpayPaymentId = paymentId;
+
+  let payment = db.payments.find((p) => p.rideId === ride.id);
+  if (!payment) {
+    payment = {
+      id: uid('pay'),
+      rideId: ride.id,
+      bookingCode: ride.bookingCode,
+      district: ride.district || 'Supaul',
+      customerName: ride.customerName,
+      driverName: ride.driverName || 'Unassigned',
+      amount: ride.finalFare,
+      platformCommission: ride.platformCommission,
+      driverEarning: ride.driverEarning,
+      method: ride.paymentMethod,
+      gateway: 'razorpay',
+      status: 'paid',
+      referenceId: paymentId,
+      refundAmount: 0,
+      refundReason: null,
+      verifiedAt: nowIso(),
+      createdAt: nowIso(),
+    };
+    db.payments.unshift(payment);
+  } else {
+    payment.status = 'paid';
+    payment.gateway = 'razorpay';
+    payment.referenceId = paymentId;
+    payment.verifiedAt = nowIso();
+  }
+
+  addLog(req.session!.name, req.session!.role, 'Razorpay Payment Verified', `${ride.bookingCode} · ${paymentId} · ₹${ride.finalFare}`);
+  saveDb();
+  broadcast('rides');
+  res.json({ ok: true, ride, payment });
+});
+
+// Razorpay Server-to-Server Webhook (verified with raw body HMAC-SHA256)
+app.post('/api/webhooks/razorpay', (req: RawBodyRequest, res) => {
+  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || '';
+  if (!webhookSecret) {
+    res.status(503).json({ error: 'RAZORPAY_WEBHOOK_SECRET is not configured.' });
+    return;
+  }
+  const signature = typeof req.headers['x-razorpay-signature'] === 'string' ? req.headers['x-razorpay-signature'].trim() : '';
+  if (!signature || !req.rawBody) {
+    res.status(400).json({ error: 'Missing webhook signature or payload.' });
+    return;
+  }
+  const expected = crypto.createHmac('sha256', webhookSecret).update(req.rawBody).digest('hex');
+  if (!safeEqualString(signature, expected)) {
+    res.status(401).json({ error: 'Invalid webhook signature.' });
+    return;
+  }
+
+  const event = req.body?.event as string | undefined;
+  const entity = req.body?.payload?.payment?.entity as { id?: string; order_id?: string; status?: string } | undefined;
+
+  if ((event === 'payment.captured' || event === 'order.paid') && entity?.order_id) {
+    const ride = db.rides.find((r) => r.razorpayOrderId === entity.order_id);
+    if (ride && ride.paymentStatus !== 'paid') {
+      ride.paymentStatus = 'paid';
+      ride.razorpayPaymentId = entity.id || ride.razorpayPaymentId || null;
+      const payment = db.payments.find((p) => p.rideId === ride.id);
+      if (payment) {
+        payment.status = 'paid';
+        payment.gateway = 'razorpay';
+        payment.referenceId = entity.id || payment.referenceId;
+        payment.verifiedAt = nowIso();
+      }
+      addLog('Razorpay Webhook', 'system', 'Webhook Payment Captured', `${ride.bookingCode} · ${entity.id || entity.order_id} · ₹${ride.finalFare}`);
+      saveDb();
+      broadcast('rides');
+    }
+  }
+
+  res.json({ ok: true });
 });
 
 // Driver Endpoints
@@ -2440,6 +2806,7 @@ app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {
     promos: db.promos,
     notifications: db.notifications,
     activityLogs: db.activityLogs,
+    integrations: getIntegrationStatus(),
   });
 });
 

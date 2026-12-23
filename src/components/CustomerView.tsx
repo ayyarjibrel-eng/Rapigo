@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiRequest } from '../lib/api';
 import { DISTRICTS, RAPIGO_ASSETS, getDistrictInfo } from '../lib/assets';
 import { formatINR, t } from '../lib/i18n';
+import { loadRazorpayCheckout } from '../lib/razorpay';
 import type {
   AuthSession,
   CustomerProfile,
@@ -92,6 +93,7 @@ export function CustomerView({
 
   // Payment verification & rating
   const [utrInput, setUtrInput] = useState('');
+  const [payBusy, setPayBusy] = useState(false);
   const [ratingStars, setRatingStars] = useState(5);
   const [ratingReview, setRatingReview] = useState('');
 
@@ -344,6 +346,80 @@ export function CustomerView({
     }
   };
 
+  const handleRazorpayPay = async (ride: RideRecord) => {
+    if (!session) return;
+    setPayBusy(true);
+    try {
+      const order = await apiRequest<{
+        orderId: string;
+        amount: number;
+        currency: string;
+        keyId: string;
+        bookingCode: string;
+        customerName: string;
+        customerPhone: string;
+      }>('/api/payments/razorpay/create-order', {
+        method: 'POST',
+        token: session.token,
+        body: { rideId: ride.id },
+      });
+
+      const loaded = await loadRazorpayCheckout();
+      if (!loaded || !window.Razorpay) {
+        showToast('Could not load Razorpay Checkout. Check internet connection or use manual UTR below.');
+        setPayBusy(false);
+        return;
+      }
+
+      const rzp = new window.Razorpay({
+        key: order.keyId,
+        amount: order.amount,
+        currency: order.currency,
+        name: 'RapiGo',
+        description: `Ride ${order.bookingCode} (${ride.district || selectedDistrict})`,
+        order_id: order.orderId,
+        prefill: {
+          name: order.customerName,
+          contact: order.customerPhone,
+        },
+        theme: {
+          color: '#1D4ED8',
+        },
+        handler: (response) => {
+          void (async () => {
+            try {
+              await apiRequest('/api/payments/razorpay/verify', {
+                method: 'POST',
+                token: session.token,
+                body: {
+                  rideId: ride.id,
+                  razorpay_order_id: response.razorpay_order_id,
+                  razorpay_payment_id: response.razorpay_payment_id,
+                  razorpay_signature: response.razorpay_signature,
+                },
+              });
+              showToast('Payment verified via Razorpay!');
+              await loadCustomerData();
+            } catch (verifyErr) {
+              showToast(verifyErr instanceof Error ? verifyErr.message : 'Razorpay verification failed');
+            } finally {
+              setPayBusy(false);
+            }
+          })();
+        },
+        modal: {
+          ondismiss: () => {
+            setPayBusy(false);
+          },
+        },
+      });
+      rzp.open();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not start Razorpay payment');
+      setPayBusy(false);
+    }
+  };
+
   const handleRateRide = async (rideId: string) => {
     if (!session) return;
     try {
@@ -532,32 +608,59 @@ export function CustomerView({
                   </div>
                 </div>
 
-                {/* Explicit UPI / Online payment verification */}
+                {/* Explicit Razorpay / Manual UPI payment verification */}
                 {activeRide.paymentMethod !== 'cash' &&
                   activeRide.paymentStatus === 'pending_verification' &&
                   activeRide.status === 'completed' && (
-                    <div className="p-4 rounded-xl bg-[#EFF4FF] border border-blue-200 mb-4">
-                      <div className="text-xs font-semibold text-[#0B1B3B] mb-1">
-                        Complete {activeRide.paymentMethod.toUpperCase()} Payment Verification
+                    <div className="p-4 rounded-xl bg-[#EFF4FF] border border-blue-200 mb-4 space-y-3">
+                      <div>
+                        <div className="text-xs font-semibold text-[#0B1B3B] mb-1">
+                          Complete {activeRide.paymentMethod.toUpperCase()} Payment
+                        </div>
+                        {config.integrations?.razorpayConfigured ? (
+                          <div className="space-y-2">
+                            <button
+                              type="button"
+                              disabled={payBusy}
+                              onClick={() => void handleRazorpayPay(activeRide)}
+                              className="w-full py-2.5 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold transition-colors disabled:opacity-60"
+                            >
+                              {payBusy
+                                ? 'Opening Razorpay...'
+                                : `Pay ${formatINR(activeRide.finalFare)} via Razorpay (UPI / Card)`}
+                            </button>
+                            <div className="text-[11px] text-slate-500">
+                              Or enter a manual UPI transaction reference (UTR) below as fallback.
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-slate-600 mb-1">
+                            {lang === 'hi'
+                              ? 'ऑनलाइन Razorpay गेटवे Keys अभी Settings → Secrets में नहीं जोड़े गए हैं। नीचे मैन्युअल UTR से भुगतान सत्यापित करें।'
+                              : 'Razorpay gateway keys are not yet configured in Settings → Secrets. Verify payment manually with your UTR below.'}
+                          </p>
+                        )}
                       </div>
-                      <p className="text-xs text-slate-600 mb-1.5">
-                        Pay {formatINR(activeRide.finalFare)} to <span className="font-mono font-medium">{config.settings.upiMerchantId}</span> and enter your transaction reference (UTR) to verify.
-                      </p>
-                      <p className="text-[11px] text-slate-500 mb-2">{t(lang, 'manualUpiNotice')}</p>
-                      <div className="flex gap-2">
-                        <input
-                          value={utrInput}
-                          onChange={(e) => setUtrInput(e.target.value)}
-                          placeholder="e.g. UTR123456789"
-                          className="flex-1 px-3 py-2 text-xs font-mono bg-white rounded-lg border border-blue-200 outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleVerifyUpi(activeRide.id)}
-                          className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold whitespace-nowrap"
-                        >
-                          {t(lang, 'verifyUpiPayment')}
-                        </button>
+                      <div className="pt-2 border-t border-blue-200/70">
+                        <p className="text-xs text-slate-600 mb-1.5">
+                          Pay {formatINR(activeRide.finalFare)} to <span className="font-mono font-medium">{config.settings.upiMerchantId}</span> and enter your UTR reference.
+                        </p>
+                        <p className="text-[11px] text-slate-500 mb-2">{t(lang, 'manualUpiNotice')}</p>
+                        <div className="flex gap-2">
+                          <input
+                            value={utrInput}
+                            onChange={(e) => setUtrInput(e.target.value)}
+                            placeholder="e.g. UTR123456789"
+                            className="flex-1 px-3 py-2 text-xs font-mono bg-white rounded-lg border border-blue-200 outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleVerifyUpi(activeRide.id)}
+                            className="px-4 py-2 rounded-lg bg-[#0B1B3B] hover:bg-[#142A57] text-white text-xs font-semibold whitespace-nowrap"
+                          >
+                            {t(lang, 'verifyUpiPayment')}
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )}

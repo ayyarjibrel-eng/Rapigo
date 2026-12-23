@@ -128,6 +128,8 @@ export interface RideRecord {
   driverEarning: number;
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
+  razorpayOrderId?: string | null;
+  razorpayPaymentId?: string | null;
   status: RideStatus;
   otpPin: string;
   customerRating: number | null;
@@ -151,6 +153,7 @@ export interface PaymentRecord {
   platformCommission: number;
   driverEarning: number;
   method: PaymentMethod;
+  gateway?: 'razorpay' | 'manual_utr' | 'cash';
   status: PaymentStatus;
   referenceId: string;
   refundAmount: number;
@@ -215,12 +218,21 @@ export interface PlatformSettings {
   termsSummary: string;
 }
 
+export interface IntegrationStatus {
+  smsMode: 'msg91' | 'fast2sms' | 'preview';
+  smsConfigured: boolean;
+  razorpayConfigured: boolean;
+  razorpayWebhookConfigured: boolean;
+  razorpayKeyId: string | null;
+}
+
 export interface PublicConfig {
   settings: PlatformSettings;
   vehicles: VehicleCategory[];
   serviceAreas: ServiceArea[];
   promos: PromoCode[];
   notifications: NotificationItem[];
+  integrations?: IntegrationStatus;
 }
 
 export interface AuthSession {
@@ -285,4 +297,5 @@ export interface AdminDashboardData {
   promos: PromoCode[];
   notifications: NotificationItem[];
   activityLogs: ActivityLog[];
+  integrations?: IntegrationStatus;
 }

@@ -2,14 +2,15 @@ import { useEffect, useState } from 'react';
 import { apiRequest } from '../lib/api';
 import { DISTRICTS } from '../lib/assets';
 import { t } from '../lib/i18n';
-import type { AuthSession, Language, ServiceArea, SupportedDistrict, VehicleType } from '../types';
-import { X, ShieldCheck, Phone, Upload, Camera, Info } from 'lucide-react';
+import type { AuthSession, IntegrationStatus, Language, ServiceArea, SupportedDistrict, VehicleType } from '../types';
+import { X, ShieldCheck, Phone, Upload, Camera, Info, CheckCircle2 } from 'lucide-react';
 
 interface AuthModalProps {
   open: boolean;
   initialRole: 'customer' | 'driver' | 'admin';
   lang: Language;
   serviceAreas: ServiceArea[];
+  integrations?: IntegrationStatus;
   onClose: () => void;
   onAuthenticated: (session: AuthSession) => void;
 }
@@ -19,6 +20,7 @@ export function AuthModal({
   initialRole,
   lang,
   serviceAreas,
+  integrations,
   onClose,
   onAuthenticated,
 }: AuthModalProps) {
@@ -28,6 +30,8 @@ export function AuthModal({
   const [name, setName] = useState('');
   const [otp, setOtp] = useState('');
   const [previewOtp, setPreviewOtp] = useState<string | null>(null);
+  const [smsDeliveryMode, setSmsDeliveryMode] = useState<'sms' | 'preview' | null>(null);
+  const [smsProvider, setSmsProvider] = useState<string | null>(null);
   const [district, setDistrict] = useState<SupportedDistrict>('Supaul');
 
   // Driver registration fields
@@ -56,6 +60,8 @@ export function AuthModal({
     setError(null);
     setOtp('');
     setPreviewOtp(null);
+    setSmsDeliveryMode(null);
+    setSmsProvider(null);
     setAdminPassword('');
     setAdminConfirmPassword('');
 
@@ -74,10 +80,16 @@ export function AuthModal({
     setError(null);
     setLoading(true);
     try {
-      const res = await apiRequest<{ previewOtp?: string }>('/api/auth/send-otp', {
+      const res = await apiRequest<{
+        previewOtp?: string;
+        deliveryMode?: 'sms' | 'preview';
+        provider?: string;
+      }>('/api/auth/send-otp', {
         method: 'POST',
         body: { phone: phone.trim(), role },
       });
+      setSmsDeliveryMode(res.deliveryMode || (res.previewOtp ? 'preview' : 'sms'));
+      setSmsProvider(res.provider || null);
       setPreviewOtp(res.previewOtp || null);
       setStep('otp');
     } catch (err) {
@@ -209,6 +221,8 @@ export function AuthModal({
                   setStep('phone');
                   setError(null);
                   setPreviewOtp(null);
+                  setSmsDeliveryMode(null);
+                  setSmsProvider(null);
                 }}
                 className={`py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
                   role === r ? 'bg-white text-[#0B1B3B] shadow-sm' : 'text-slate-600 hover:text-[#0B1B3B]'
@@ -370,6 +384,13 @@ export function AuthModal({
                   </>
                 )}
               </div>
+              <div className="text-[11px] text-slate-500">
+                {integrations?.smsConfigured
+                  ? `Live SMS OTP enabled via ${integrations.smsMode.toUpperCase()}.`
+                  : lang === 'hi'
+                    ? 'टेस्ट मोड: SMS गेटवे Secrets अभी सेट नहीं हैं, इसलिए प्रीव्यू OTP दिखाया जाएगा।'
+                    : 'Test mode: SMS gateway secrets are not configured yet, so a preview OTP will be shown.'}
+              </div>
               <button
                 type="submit"
                 disabled={loading}
@@ -381,7 +402,16 @@ export function AuthModal({
             </form>
           ) : step === 'otp' ? (
             <form onSubmit={handleVerifyOtp} className="space-y-4">
-              {previewOtp && (
+              {smsDeliveryMode === 'sms' ? (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <span>
+                    {lang === 'hi'
+                      ? `6 अंकों का OTP ${(smsProvider || 'SMS').toUpperCase()} द्वारा +91 ${phone} पर भेजा गया है।`
+                      : `6-digit OTP sent via ${(smsProvider || 'SMS').toUpperCase()} to +91 ${phone}.`}
+                  </span>
+                </div>
+              ) : previewOtp ? (
                 <div className="p-3 rounded-xl bg-[#EFF4FF] border border-blue-200 text-xs text-[#0B1B3B] space-y-1.5">
                   <div className="flex items-center justify-between">
                     <span className="font-medium">{t(lang, 'previewOtpNote')}</span>
@@ -395,10 +425,14 @@ export function AuthModal({
                   </div>
                   <div className="flex items-start gap-1.5 text-[11px] text-slate-600">
                     <Info className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0 mt-0.5" />
-                    <span>{t(lang, 'testModeOtpNotice')}</span>
+                    <span>
+                      {lang === 'hi'
+                        ? 'टेस्ट मोड: असली SMS भेजने के लिए Settings → Secrets में MSG91 या Fast2SMS keys जोड़ें।'
+                        : 'Test mode: add MSG91 or Fast2SMS secrets in Settings → Secrets to send real SMS.'}
+                    </span>
                   </div>
                 </div>
-              )}
+              ) : null}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                   Enter 6-digit OTP for +91 {phone}
